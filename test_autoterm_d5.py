@@ -111,10 +111,10 @@ class TestResponseParsing(unittest.TestCase):
             0x00, 0x05, 0x00, 0x00, 0x00, 0x00,
             0x7C,  # voltage (124 = 12.4V)
             0x00,
-            0x19,  # core_temp (25C)
+            0x19,  # ambient_temp (25C)
             0x00,  # op_state (OFF)
             0x00,
-            0x1A,  # byte16
+            0x1A,  # fluid_temp (26C)
             0x18,  # byte17
             0x00,
             0x64,  # fuel_pump_hz
@@ -132,8 +132,8 @@ class TestResponseParsing(unittest.TestCase):
 
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.voltage, 12.4)
-        self.assertEqual(parsed.core_temp, 25)
-        self.assertEqual(parsed.byte16_set, 0x1A)
+        self.assertEqual(parsed.ambient_temp, 25)
+        self.assertEqual(parsed.fluid_temp, 0x1A)
         self.assertEqual(parsed.byte17_get, 0x18)
 
     def test_parse_invalid_crc(self):
@@ -256,8 +256,8 @@ class TestStatusResponse(unittest.TestCase):
         )
         self.assertEqual(response.state_code, 0)
         self.assertEqual(response.voltage, 0.0)
-        self.assertEqual(response.core_temp, 0)
-        self.assertEqual(response.byte16_set, 0)
+        self.assertEqual(response.ambient_temp, 0)
+        self.assertEqual(response.fluid_temp, 0)
         self.assertEqual(response.byte17_get, 0)
         self.assertEqual(response.all_bytes, [])
 
@@ -266,8 +266,8 @@ class TestConstants(unittest.TestCase):
     """Tests for protocol constants"""
 
     def test_baud_rate(self):
-        """Test baud rate is correct for D5"""
-        self.assertEqual(autoterm.BAUD_RATE, 2400)
+        """Test default baud rate is correct for D5"""
+        self.assertEqual(autoterm.DEFAULT_BAUD_RATE, 2400)
 
     def test_preamble(self):
         """Test preamble byte"""

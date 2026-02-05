@@ -38,7 +38,8 @@ from enum import IntEnum
 # Protocol Constants
 # -----------------------------------------------------------------------------
 
-BAUD_RATE = 2400  # D5 specific - NOT 9600!
+DEFAULT_BAUD_RATE = 2400  # D5 air heater default
+# Flow 5D with Comfort Control may use 19200
 PREAMBLE = 0xAA
 DEVICE_CONTROLLER = 0x03
 DEVICE_HEATER = 0x04
@@ -47,8 +48,13 @@ DEVICE_HEATER = 0x04
 CMD_START = 0x01
 CMD_GET_SETTINGS = 0x02
 CMD_STOP = 0x03
+CMD_DIAGNOSTIC = 0x07  # Diagnostic/component test mode
+CMD_DIAGNOSTIC_ALT = 0x0E  # Alternative diagnostic (Gemini suggestion)
 CMD_STATUS = 0x0F
 CMD_PANEL_TEMP = 0x11
+
+# Diagnostic component IDs
+COMPONENT_PUMP = 0x03
 
 # Temperature mode
 MODE_TEMPERATURE = 0x01
@@ -59,10 +65,19 @@ class OPState(IntEnum):
     """Operating states from byte 14 of status response"""
     OFF = 0x00
     START = 0x01
+    IGNITE = 0x02  # Ignition phase
     RUNNING = 0x04
     COOLING = 0x05
     TESTING = 0x06  # Pump test during startup
     VENTILATION = 0x08
+    WARMUP = 0x0A  # Warming up after ignition
+    STARTUP_PUMP = 0x0C  # High pump RPM phase during startup
+    STABILIZE = 0x0D  # Stabilizing / transitional state
+    PREHEAT = 0x0E  # Preheating phase
+    VENT = 0x0F  # Ventilation / cooldown before shutdown
+    SHUTDOWN = 0x11  # Shutdown/error state?
+    STANDBY = 0x19  # Standby / waiting state
+    BOOT = 0x29  # Initial boot state with high pump RPM
 
 
 @dataclass
@@ -78,12 +93,22 @@ class StatusResponse:
     error_byte6: int = 0
     error_byte7: int = 0
     voltage: float = 0.0
-    core_temp: int = 0
+    ambient_temp: int = 0  # Ambient/intake air temp sensor (payload[8])
     op_state: int = 0
-    
-    # KEY INVESTIGATION TARGETS
-    byte16_set: int = 0  # Fan/Pump SET value?
-    byte17_get: int = 0  # Fan/Pump GET value?
+
+    # Temperature fields (under investigation)
+    fluid_temp: int = 0  # Candidate 1: payload[11] - was reading 88 when display showed 60
+    fluid_temp_alt: int = 0  # Candidate 2: payload[3] - was reading 58 when display showed 60
+    byte17_get: int = 0  # Unknown - often 0xFF or 0x00 on D5
+
+    # Pump speed candidates
+    pump_byte15: int = 0  # payload[15] - our observation: 1-20 range
+    pump_byte16: int = 0  # payload[16] - counter/timer
+
+    # Gemini's Flow 5D interpretation (alternative)
+    gemini_liquid_temp: int = 0  # payload[6] - Gemini says this is liquid temp
+    gemini_pump_pct: int = 0  # payload[11] - Gemini says this is pump speed %
+    gemini_voltage: float = 0.0  # payload[9:10] as 16-bit
     
     # Fuel pump
     fuel_pump_hz: float = 0.0
@@ -181,6 +206,58 @@ def cmd_stop() -> bytes:
     return build_message(CMD_STOP)
 
 
+def cmd_get_settings() -> bytes:
+    """
+    Request current settings (Command 0x02).
+    Format: AA 03 00 00 02 [CRC]
+    """
+    return build_message(CMD_GET_SETTINGS)
+
+
+def cmd_set_pump_pwm(percent: int) -> bytes:
+    """
+    Set pump PWM max via Diagnostic mode (Command 0x07).
+
+    Format: AA 03 02 00 07 03 [Speed] [CRC]
+    - 03 = Component ID for pump
+    - Speed: 0-100 (0x00-0x64) as percentage
+
+    Default is 0x64 (100%), Alde recommends 0x1E-0x32 (30-50%).
+    """
+    percent = max(0, min(100, percent))
+    payload = bytes([COMPONENT_PUMP, percent])
+    return build_message(CMD_DIAGNOSTIC, payload)
+
+
+def cmd_write_settings(pump_percent: int) -> bytes:
+    """
+    Write settings via Command 0x02 (EEPROM write).
+
+    Format: AA 03 [Len] 00 02 [Settings payload] [CRC]
+    Trying to write pump PWM value.
+    """
+    percent = max(0, min(100, pump_percent))
+    # Try simple payload: just the pump value
+    # Position might need adjustment based on actual EEPROM layout
+    payload = bytes([percent])
+    return build_message(CMD_GET_SETTINGS, payload)
+
+
+def cmd_set_pump_pwm_alt(percent: int) -> bytes:
+    """
+    Set pump PWM via alternative Diagnostic mode (Command 0x0E).
+
+    Format: AA 03 02 00 0E 03 [Speed] [CRC]
+    - 03 = Component ID for pump
+    - Speed: 0-100 (0x00-0x64) as percentage
+
+    Gemini suggested both 0x07 and 0x0E for diagnostic control.
+    """
+    percent = max(0, min(100, percent))
+    payload = bytes([COMPONENT_PUMP, percent])
+    return build_message(CMD_DIAGNOSTIC_ALT, payload)
+
+
 # -----------------------------------------------------------------------------
 # Response Parser
 # -----------------------------------------------------------------------------
@@ -198,7 +275,11 @@ def parse_status_response(data: bytes, timestamp: datetime) -> Optional[StatusRe
     if len(data) < 7:
         return None
         
-    if data[0] != PREAMBLE or data[1] != DEVICE_HEATER:
+    if data[0] != PREAMBLE:
+        return None
+
+    # Accept device 0x04 (heater) or 0x00 (also seen in responses)
+    if data[1] not in (DEVICE_HEATER, 0x00):
         return None
     
     payload_len = data[2]
@@ -233,17 +314,19 @@ def parse_status_response(data: bytes, timestamp: datetime) -> Optional[StatusRe
     if len(payload) >= 7:
         response.voltage = payload[6] / 10.0
     
-    # Core/coolant temp at payload index 8 (byte 13)
+    # Ambient/intake temp at payload index 8 (byte 13)
     if len(payload) >= 9:
-        response.core_temp = payload[8]
+        response.ambient_temp = payload[8]
     
     # OPState at payload index 9 (byte 14)
     if len(payload) >= 10:
         response.op_state = payload[9]
     
-    # KEY TARGETS: payload index 11-12 (bytes 16-17)
+    # Candidate fluid temps
+    if len(payload) >= 4:
+        response.fluid_temp_alt = payload[3]  # Candidate 2: closer to factory display
     if len(payload) >= 12:
-        response.byte16_set = payload[11]
+        response.fluid_temp = payload[11]  # Candidate 1: original assumption
     if len(payload) >= 13:
         response.byte17_get = payload[12]
     
@@ -258,6 +341,20 @@ def parse_status_response(data: bytes, timestamp: datetime) -> Optional[StatusRe
     # Glow current at payload index 17 (byte 22)
     if len(payload) >= 18:
         response.glow_current = payload[17]
+
+    # Pump speed candidates
+    if len(payload) >= 16:
+        response.pump_byte15 = payload[15]
+    if len(payload) >= 17:
+        response.pump_byte16 = payload[16]
+
+    # Gemini's Flow 5D interpretation
+    if len(payload) >= 7:
+        response.gemini_liquid_temp = payload[6]
+    if len(payload) >= 11:
+        response.gemini_voltage = ((payload[9] << 8) | payload[10]) / 100.0 if len(payload) >= 11 else 0.0
+    if len(payload) >= 12:
+        response.gemini_pump_pct = payload[11]
     
     return response
 
@@ -269,8 +366,9 @@ def parse_status_response(data: bytes, timestamp: datetime) -> Optional[StatusRe
 class D5Connection:
     """Handles serial communication with D5 heater"""
     
-    def __init__(self, port: str, timeout: float = 0.5):
+    def __init__(self, port: str, baud_rate: int = DEFAULT_BAUD_RATE, timeout: float = 0.5):
         self.port = port
+        self.baud_rate = baud_rate
         self.timeout = timeout
         self.serial: Optional[serial.Serial] = None
         
@@ -279,7 +377,7 @@ class D5Connection:
         try:
             self.serial = serial.Serial(
                 port=self.port,
-                baudrate=BAUD_RATE,
+                baudrate=self.baud_rate,
                 bytesize=serial.EIGHTBITS,
                 parity=serial.PARITY_NONE,
                 stopbits=serial.STOPBITS_ONE,
@@ -356,13 +454,14 @@ def list_serial_ports() -> List[Tuple[str, str]]:
     return [(p.device, p.description) for p in ports]
 
 
-def detect_autoterm_d5(timeout: float = 1.0) -> Optional[str]:
+def detect_autoterm_d5(baud_rate: int = DEFAULT_BAUD_RATE, timeout: float = 1.0) -> Optional[str]:
     """
     Scan all available serial ports and attempt to identify an Autoterm D5.
 
     Sends a status request to each port and checks for a valid D5 response.
 
     Args:
+        baud_rate: Baud rate to use (2400 for D5, 19200 for Flow 5D)
         timeout: Timeout in seconds for each port attempt
 
     Returns:
@@ -388,7 +487,7 @@ def detect_autoterm_d5(timeout: float = 1.0) -> Optional[str]:
             # Open connection with D5 settings
             ser = serial.Serial(
                 port=port,
-                baudrate=BAUD_RATE,
+                baudrate=baud_rate,
                 bytesize=serial.EIGHTBITS,
                 parity=serial.PARITY_NONE,
                 stopbits=serial.STOPBITS_ONE,
@@ -543,9 +642,10 @@ class TestLogger:
 
         line = (
             f"\033[92m[{ts.strftime('%H:%M:%S')}] RX: "
-            f"State={op_name} V={response.voltage:.1f}V T={response.core_temp}°C "
-            f"Mod={response.modulation} B16=0x{response.byte16_set:02X} B17=0x{response.byte17_get:02X} "
-            f"FuelHz={response.fuel_pump_hz:.2f}\033[0m"
+            f"State={op_name} V={response.voltage:.1f}V Amb={response.ambient_temp}°C "
+            f"F1={response.fluid_temp} F2={response.fluid_temp_alt} "
+            f"P15={response.pump_byte15} P16={response.pump_byte16} "
+            f"Mod={response.modulation}\033[0m"
         )
         print(line)
     
@@ -565,9 +665,9 @@ class TestLogger:
             f"[{ts.strftime('%H:%M:%S.%f')[:-3]}] PARSED: "
             f"OPState={op_name} "
             f"Volt={response.voltage:.1f}V "
-            f"Temp={response.core_temp}°C "
+            f"Amb={response.ambient_temp}°C "
+            f"F1={response.fluid_temp}°C F2={response.fluid_temp_alt}°C "
             f"Mod={response.modulation} "
-            f">>> B16=0x{response.byte16_set:02X} B17=0x{response.byte17_get:02X} <<< "
             f"FuelHz={response.fuel_pump_hz:.2f}\n"
         )
         self.file.write(line)
@@ -634,23 +734,23 @@ class TestLogger:
             self.file.write("No valid responses captured.\n")
             return
         
-        # Byte 16-17 analysis
-        b16_values = [r.byte16_set for r in self.responses]
-        b17_values = [r.byte17_get for r in self.responses]
-        
-        self.file.write("KEY INVESTIGATION BYTES:\n")
+        # Temperature analysis
+        fluid_temps = [r.fluid_temp for r in self.responses]
+        ambient_temps = [r.ambient_temp for r in self.responses]
+
+        self.file.write("TEMPERATURE DATA:\n")
         self.file.write("-" * 40 + "\n")
-        self.file.write(f"Byte 16 (SET): min=0x{min(b16_values):02X}, max=0x{max(b16_values):02X}, "
-                       f"unique values: {len(set(b16_values))}\n")
-        self.file.write(f"Byte 17 (GET): min=0x{min(b17_values):02X}, max=0x{max(b17_values):02X}, "
-                       f"unique values: {len(set(b17_values))}\n")
-        
-        # Check if bytes changed
-        b16_changed = len(set(b16_values)) > 1
-        b17_changed = len(set(b17_values)) > 1
-        
-        self.file.write(f"\nByte 16 changed during test: {'YES' if b16_changed else 'NO'}\n")
-        self.file.write(f"Byte 17 changed during test: {'YES' if b17_changed else 'NO'}\n")
+        self.file.write(f"Fluid Temp: min={min(fluid_temps)}°C, max={max(fluid_temps)}°C, "
+                       f"unique values: {len(set(fluid_temps))}\n")
+        self.file.write(f"Ambient Temp: min={min(ambient_temps)}°C, max={max(ambient_temps)}°C, "
+                       f"unique values: {len(set(ambient_temps))}\n")
+
+        # Check if temps changed
+        fluid_changed = len(set(fluid_temps)) > 1
+        ambient_changed = len(set(ambient_temps)) > 1
+
+        self.file.write(f"\nFluid temp changed during test: {'YES' if fluid_changed else 'NO'}\n")
+        self.file.write(f"Ambient temp changed during test: {'YES' if ambient_changed else 'NO'}\n")
         
         # Correlation with user events
         self.file.write(f"\nUser Events Recorded: {len(self.user_events)}\n")
@@ -683,27 +783,23 @@ class TestLogger:
         self.file.write("\n" + "=" * 70 + "\n")
         self.file.write("CONCLUSION:\n")
         self.file.write("-" * 40 + "\n")
-        
-        if b16_changed or b17_changed:
-            self.file.write("POSITIVE: Bytes 16-17 showed variation during test!\n")
-            self.file.write("This suggests these bytes may contain dynamic data (possibly pump).\n")
-            self.file.write("Correlate changes with user-marked pump sound events.\n")
-        else:
-            self.file.write("NEGATIVE: Bytes 16-17 remained constant during test.\n")
-            self.file.write("These bytes may be fixed values on D5, or pump speed is not reported.\n")
-            self.file.write("Consider: pump speed may be hardware-controlled (PWM), not protocol.\n")
-        
+
+        if fluid_changed:
+            self.file.write("Fluid temperature varied during test as expected.\n")
+        if ambient_changed:
+            self.file.write("Ambient temperature varied during test.\n")
+
         self.file.write("=" * 70 + "\n")
         self.file.flush()
-        
+
         # Print summary to console
         print("\n" + "=" * 50)
         print("TEST COMPLETE - SUMMARY")
         print("=" * 50)
         print(f"Responses captured: {len(self.responses)}")
         print(f"User events: {len(self.user_events)}")
-        print(f"Byte 16 range: 0x{min(b16_values):02X} - 0x{max(b16_values):02X} ({'CHANGED' if b16_changed else 'constant'})")
-        print(f"Byte 17 range: 0x{min(b17_values):02X} - 0x{max(b17_values):02X} ({'CHANGED' if b17_changed else 'constant'})")
+        print(f"Fluid temp: {min(fluid_temps)}°C - {max(fluid_temps)}°C ({'CHANGED' if fluid_changed else 'constant'})")
+        print(f"Ambient temp: {min(ambient_temps)}°C - {max(ambient_temps)}°C ({'CHANGED' if ambient_changed else 'constant'})")
         print(f"\nFull log saved to: {self.filename}")
     
     def close(self):
@@ -850,6 +946,21 @@ class SimpleInputHandler:
         elif key in '12':
             # 1 and 2 are too low (min is 30°C), use for pump level notes instead
             self.logger.log_user_event("PUMP_LEVEL", f"Estimated pump speed: {key}/9")
+        elif key == 'R':
+            # Read current settings
+            print("\n>>> Reading settings (CMD 0x02)...")
+            self.logger.log_user_event("GET_SETTINGS", "Requesting current settings")
+            return 'GET_SETTINGS'
+        elif key == 'W':
+            # Write pump PWM to 30% via CMD 0x07
+            print("\n>>> Setting pump PWM to 30% (CMD 0x07)...")
+            self.logger.log_user_event("SET_PUMP", "Setting pump PWM to 30% via CMD 0x07")
+            return 'SET_PUMP:30'
+        elif key == 'E':
+            # Write pump PWM to 30% via CMD 0x0E (alternative)
+            print("\n>>> Setting pump PWM to 30% (CMD 0x0E)...")
+            self.logger.log_user_event("SET_PUMP_ALT", "Setting pump PWM to 30% via CMD 0x0E")
+            return 'SET_PUMP_ALT:30'
         return None
 
     def print_help(self):
@@ -858,6 +969,9 @@ class SimpleInputHandler:
         print("COMMANDS:")
         print("  3-9  = Start heater (30-90°C)")
         print("  0    = Stop heater")
+        print("  R    = Read settings (CMD 0x02)")
+        print("  W    = Set pump PWM to 30% (CMD 0x07)")
+        print("  E    = Set pump PWM to 30% (CMD 0x0E)")
         print("  T    = Start tail mode (show raw data)")
         print("  ESC  = Stop tail mode")
         print("  P    = Mark pump sound change")
@@ -874,10 +988,11 @@ class SimpleInputHandler:
 class D5TestRunner:
     """Main test orchestrator - Interactive mode"""
 
-    def __init__(self, port: str, duration: int = 600):
+    def __init__(self, port: str, baud_rate: int = DEFAULT_BAUD_RATE, duration: int = 600):
         self.port = port
+        self.baud_rate = baud_rate
         self.duration = duration
-        self.connection = D5Connection(port)
+        self.connection = D5Connection(port, baud_rate)
 
         # Generate log filename
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -885,11 +1000,14 @@ class D5TestRunner:
         self.logger = TestLogger(self.log_filename)
 
         self.input_handler = SimpleInputHandler(self.logger, self.connection)
+        self.last_keepalive = time.time()
+        self.keepalive_interval = 10  # Resend start command every 10 seconds
 
     def run(self):
         """Run interactive test session"""
         print(f"\nAutoterm D5 Protocol Investigation - Interactive Mode")
         print(f"Port: {self.port}")
+        print(f"Baud rate: {self.baud_rate}")
         print(f"Log file: {self.log_filename}")
 
         # Connect
@@ -906,10 +1024,8 @@ class D5TestRunner:
         except KeyboardInterrupt:
             print("\n\nInterrupted by user (Ctrl+C)")
         finally:
-            # Ensure heater is stopped if it was running
-            if self.input_handler.heater_running:
-                print("\nSending stop command...")
-                self._send_stop()
+            # Note: We do NOT stop the heater on exit - heater operates independently
+            # and user may want to restart the tool while heater continues running
 
             # Generate summary
             self.logger.generate_summary()
@@ -937,27 +1053,37 @@ class D5TestRunner:
                 elif command.startswith('START:'):
                     temp = int(command.split(':')[1])
                     self._send_start(temp)
+                elif command == 'GET_SETTINGS':
+                    self._get_settings()
+                elif command.startswith('SET_PUMP:'):
+                    percent = int(command.split(':')[1])
+                    self._set_pump(percent)
+                elif command.startswith('SET_PUMP_ALT:'):
+                    percent = int(command.split(':')[1])
+                    self._set_pump_alt(percent)
 
-            # Poll status
+            # Send keep-alive (resend start command) if heater is running
+            if self.input_handler.heater_running:
+                if time.time() - self.last_keepalive >= self.keepalive_interval:
+                    self._send_start(self.input_handler.current_target_temp, quiet=True)
+                    self.last_keepalive = time.time()
+
+            # Poll status (no delay - poll as fast as heater responds)
             self._poll_status()
 
-            # Wait before next poll
-            time.sleep(1.0)
-
-    def _send_start(self, temp: int):
+    def _send_start(self, temp: int, quiet: bool = False):
         """Send start command with temperature target"""
         cmd = cmd_start_temperature(temp)
-        self.logger.log_tx(cmd, tail_mode=self.input_handler.tail_mode)
+        self.logger.log_tx(cmd, tail_mode=self.input_handler.tail_mode and not quiet)
 
         response = self.connection.send_command(cmd)
         if response:
-            self.logger.log_rx(response, tail_mode=False)  # Don't show raw RX in tail
-            # Parse and show confirmation
+            self.logger.log_rx(response, tail_mode=False)
             timestamp = datetime.now()
             parsed = parse_status_response(response, timestamp)
-            if parsed and self.input_handler.tail_mode:
+            if parsed and self.input_handler.tail_mode and not quiet:
                 self.logger.log_parsed_tail(parsed)
-        else:
+        elif not quiet:
             self.logger.log_error("No response to START command")
 
     def _send_stop(self):
@@ -972,6 +1098,47 @@ class D5TestRunner:
             parsed = parse_status_response(response, timestamp)
             if parsed and self.input_handler.tail_mode:
                 self.logger.log_parsed_tail(parsed)
+
+    def _get_settings(self):
+        """Request current settings (CMD 0x02)"""
+        cmd = cmd_get_settings()
+        self.logger.log_tx(cmd, tail_mode=True)
+
+        response = self.connection.send_command(cmd)
+        if response:
+            self.logger.log_rx(response, tail_mode=True)
+            hex_str = ' '.join(f'{b:02X}' for b in response)
+            print(f"  Settings response: {hex_str}")
+        else:
+            print("  No response to GET_SETTINGS")
+
+    def _set_pump(self, percent: int):
+        """Set pump PWM via diagnostic command (CMD 0x07)"""
+        cmd = cmd_set_pump_pwm(percent)
+        self.logger.log_tx(cmd, tail_mode=True)
+        self.logger.log_user_event("SET_PUMP_CMD", f"Sent pump PWM command: {percent}%")
+
+        response = self.connection.send_command(cmd)
+        if response:
+            self.logger.log_rx(response, tail_mode=True)
+            hex_str = ' '.join(f'{b:02X}' for b in response)
+            print(f"  Response: {hex_str}")
+        else:
+            print("  No response to SET_PUMP")
+
+    def _set_pump_alt(self, percent: int):
+        """Set pump PWM via alternative diagnostic command (CMD 0x0E)"""
+        cmd = cmd_set_pump_pwm_alt(percent)
+        self.logger.log_tx(cmd, tail_mode=True)
+        self.logger.log_user_event("SET_PUMP_ALT_CMD", f"Sent pump PWM command via 0x0E: {percent}%")
+
+        response = self.connection.send_command(cmd)
+        if response:
+            self.logger.log_rx(response, tail_mode=True)
+            hex_str = ' '.join(f'{b:02X}' for b in response)
+            print(f"  Response: {hex_str}")
+        else:
+            print("  No response to SET_PUMP (0x0E)")
 
     def _poll_status(self):
         """Poll for status and log response"""
@@ -1001,9 +1168,9 @@ class D5TestRunner:
                     temp_target = f"{self.input_handler.current_target_temp}°C" if self.input_handler.heater_running else "--"
 
                     print(f"\r[{status} {temp_target}] {op_name:10} | "
-                          f"V={parsed.voltage:.1f}V T={parsed.core_temp}°C | "
-                          f"B16=0x{parsed.byte16_set:02X} B17=0x{parsed.byte17_get:02X} | "
-                          f"Fuel={parsed.fuel_pump_hz:.2f}Hz  ", end='', flush=True)
+                          f"V={parsed.voltage:.1f} gV={parsed.gemini_voltage:.2f} | "
+                          f"T={parsed.fluid_temp} gT={parsed.gemini_liquid_temp} | "
+                          f"P={parsed.pump_byte15} gP={parsed.gemini_pump_pct}  ", end='', flush=True)
             else:
                 self.logger.log_error(f"Failed to parse response: {response.hex()}")
         else:
@@ -1014,7 +1181,7 @@ class D5TestRunner:
 # Quick Monitor Mode (no temperature changes)
 # -----------------------------------------------------------------------------
 
-def quick_monitor(port: str, duration: int = 60):
+def quick_monitor(port: str, baud_rate: int = DEFAULT_BAUD_RATE, duration: int = 60):
     """
     Quick monitoring mode - just poll status without changing heater state.
     Useful for observing current behavior without affecting heater.
@@ -1022,10 +1189,11 @@ def quick_monitor(port: str, duration: int = 60):
     """
     print(f"\nQuick Monitor Mode")
     print(f"Port: {port}")
+    print(f"Baud rate: {baud_rate}")
     print(f"Duration: {duration} seconds")
     print("This mode only monitors - does not send start/stop commands\n")
 
-    connection = D5Connection(port)
+    connection = D5Connection(port, baud_rate)
 
     if not connection.connect():
         print("Failed to connect!")
@@ -1116,9 +1284,8 @@ def quick_monitor(port: str, duration: int = 60):
 
                         print(f"\r[{timestamp.strftime('%H:%M:%S')}] "
                               f"{op_name:10} V={parsed.voltage:5.1f}V "
-                              f"T={parsed.core_temp:3}°C "
-                              f"B16=0x{parsed.byte16_set:02X} B17=0x{parsed.byte17_get:02X} "
-                              f"Fuel={parsed.fuel_pump_hz:.2f}Hz  ", end='', flush=True)
+                              f"Amb={parsed.ambient_temp:3} F1={parsed.fluid_temp:3} F2={parsed.fluid_temp_alt:3} "
+                              f"P15={parsed.pump_byte15:3} P16={parsed.pump_byte16:3}  ", end='', flush=True)
                 else:
                     print(f"\r[{timestamp.strftime('%H:%M:%S')}] Parse error  ", end='', flush=True)
                     logger.log_error(f"Parse error: {response.hex()}")
@@ -1126,7 +1293,7 @@ def quick_monitor(port: str, duration: int = 60):
                 print(f"\r[{datetime.now().strftime('%H:%M:%S')}] No response  ", end='', flush=True)
                 logger.log_error("No response")
 
-            time.sleep(1.0)
+            # No delay - poll as fast as heater responds
 
     except KeyboardInterrupt:
         print("\n\nMonitoring stopped.")
@@ -1167,6 +1334,8 @@ Interactive commands:
 
     parser.add_argument('--port', '-p',
                         help='Serial port (e.g., /dev/ttyUSB0 or COM3). Auto-detects if not specified.')
+    parser.add_argument('--baud', '-b', type=int, default=DEFAULT_BAUD_RATE,
+                        help=f'Baud rate (default: {DEFAULT_BAUD_RATE}, try 19200 for Flow 5D with Comfort Control)')
     parser.add_argument('--duration', '-d', type=int, default=600,
                         help='Test duration in seconds (default: 600)')
     parser.add_argument('--monitor', '-m', action='store_true',
@@ -1191,25 +1360,25 @@ Interactive commands:
 
     # Detect-only mode
     if args.detect:
-        port = detect_autoterm_d5()
+        port = detect_autoterm_d5(args.baud)
         if port:
-            print(f"\nAutoterm D5 detected on: {port}")
+            print(f"\nAutoterm D5 detected on: {port} at {args.baud} baud")
         return
 
     # Get port (specified or auto-detect)
     port = args.port
     if not port:
-        print("No port specified, attempting auto-detection...\n")
-        port = detect_autoterm_d5()
+        print(f"No port specified, attempting auto-detection at {args.baud} baud...\n")
+        port = detect_autoterm_d5(args.baud)
         if not port:
             print("\nUse --port to specify the port manually, or --list to see available ports.")
             return
         print(f"\nUsing detected port: {port}\n")
 
     if args.monitor:
-        quick_monitor(port, args.duration)
+        quick_monitor(port, args.baud, args.duration)
     else:
-        runner = D5TestRunner(port, args.duration)
+        runner = D5TestRunner(port, args.baud, args.duration)
         runner.run()
 
 

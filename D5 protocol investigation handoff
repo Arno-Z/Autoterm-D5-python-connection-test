@@ -1,0 +1,256 @@
+# Handoff: Autoterm D5 Protocol Investigation - Pump Speed Bytes Discovery
+
+## Context
+
+This is a hobby project for smart heating control in a 50-year-old campervan. The Autoterm D5 (Flow 5D) liquid diesel heater replaces an old Primus 2480 boiler. The goal is ESP32-based intelligent control using the serial protocol.
+
+**Critical Discovery**: Community reverse engineering has extensively documented Air heater protocols (2D/4D), but the Flow 5D liquid heater has key differences. Status response bytes 16-17 contain fan speed on Air heaters - on the D5, these bytes may contain **Pierburg circulation pump data** instead.
+
+## Objective
+
+Create a Python test script that:
+1. Communicates with the Autoterm D5 via serial (VanPi USB cable)
+2. Logs complete status responses with timestamps
+3. Highlights bytes suspected to contain pump data (16, 17, 19, 21)
+4. Allows user input to mark audible pump speed changes
+5. Correlates byte changes with pump sound observations
+6. Runs a 10-minute test cycle through different temperature setpoints
+
+## Hardware Setup
+
+```
+Laptop USB → VanPi USB-JST Cable → Autoterm D5 Heater Port
+                    │
+                    └── FTDI FT232R chip inside cable
+                        Provides USB-serial conversion
+                        12V from heater → 5V for logic
+```
+
+**Serial Settings (VALIDATED)**:
+- Baud rate: **2400** (NOT 9600 - D5 specific!)
+- Data bits: 8
+- Parity: None
+- Stop bits: 1
+- CRC: CRC16-MODBUS, **Big-Endian** (high byte first)
+
+## Protocol Specification
+
+### Message Format
+```
+┌──────┬────────┬─────┬──────┬──────┬─────────────┬──────────┐
+│ 0xAA │ Device │ Len │ ID1  │ ID2  │ Payload     │ CRC16_BE │
+│ (1)  │  (1)   │ (1) │ (1)  │ (1)  │ (Len bytes) │   (2)    │
+└──────┴────────┴─────┴──────┴──────┴─────────────┴──────────┘
+```
+
+- Header: Always 0xAA
+- Device: 0x03 = request to heater, 0x04 = response from heater
+- Length: Payload length (bytes after ID2, before CRC)
+- ID1: Usually 0x00
+- ID2: Command ID
+- CRC: CRC16-MODBUS polynomial 0xA001, init 0xFFFF, append as big-endian
+
+### CRC16-MODBUS Implementation
+```python
+def calculate_crc16(data: bytes) -> int:
+    """CRC16-MODBUS: polynomial 0xA001, init 0xFFFF"""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 0x0001:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+    return crc
+
+# Append CRC as BIG-ENDIAN (high byte first)
+def build_message(data: bytes) -> bytes:
+    crc = calculate_crc16(data)
+    return data + bytes([crc >> 8, crc & 0xFF])
+```
+
+### Key Commands
+
+**Status Request (0x0F)** - Poll every 1-2 seconds:
+```
+TX: AA 03 00 00 0F [CRC_HI] [CRC_LO]
+RX: AA 04 12 00 0F [18 bytes payload] [CRC_HI] [CRC_LO]
+```
+
+**Start with Temperature Target (0x01)** - VALIDATED WORKING:
+```
+TX: AA 03 06 00 01 FF FF 01 <TEMP> 00 09 [CRC_HI] [CRC_LO]
+                        │    │       │
+                        │    │       └── Power level (09 = max)
+                        │    └────────── Target temperature (30-90°C)
+                        └────────────── Mode: 01 = temperature control
+```
+
+**Power OFF (0x03)**:
+```
+TX: AA 03 00 00 03 [CRC_HI] [CRC_LO]
+```
+
+### Status Response Byte Map (0x0F Response)
+
+Based on Air heater research - **bytes 16-17 are key investigation targets**:
+
+| Byte | Air 2D/4D | D5 Hypothesis | Notes |
+|------|-----------|---------------|-------|
+| 0 | State code | State code | Same |
+| 1 | Modulation | Modulation | 0-8 observed |
+| 5-7 | Errors/LED/Step | Errors/LED/Step | To investigate |
+| 11 | Voltage × 10 | Voltage × 10 | **VALIDATED** (e.g., 0x84 = 13.2V) |
+| 13 | Core temp °C | Coolant temp °C? | May differ on liquid heater |
+| 14 | OPState | OPState | See table below |
+| **16** | **Fan SET** | **Pump SET?** | **KEY TARGET** |
+| **17** | **Fan GET** | **Pump GET?** | **KEY TARGET** (measured) |
+| 19 | Fuel pump Hz×100 | Fuel pump Hz×100 | 0.8-1.5 Hz range |
+| 21 | Fuel pump (meas) | Fuel pump (meas) | Possibly measured value |
+| 22 | Glow current | Glow current | 0-9A during start/stop |
+
+### OPState Values (Byte 14)
+
+| Code | State | Notes |
+|------|-------|-------|
+| 0x00 | OFF/STANDBY | Ready, not running |
+| 0x01 | START | Startup initiated |
+| 0x04 | RUNNING | Normal combustion |
+| 0x05 | COOLING | Shutdown cooling cycle |
+| **0x06** | **TESTING** | Pump test! Brief during startup |
+| 0x08 | VENTILATION | Fan only mode |
+
+## Test Protocol
+
+### 10-Minute Investigation Cycle
+
+```
+Phase 1: BASELINE (0:00-1:00)
+- D5 in standby
+- Log status responses
+- Establish baseline for all bytes
+
+Phase 2: STARTUP (1:00-3:00)  
+- Start heater at 90°C target (maximum power)
+- Listen for pump speed changes
+- Press 'P' when pump sound changes
+- Log OPState 0x06 if it appears
+
+Phase 3: HIGH POWER RUNNING (3:00-5:00)
+- Heater running at full power
+- Pump should be at high speed
+- Record bytes 16-17 values
+
+Phase 4: THROTTLE DOWN (5:00-7:00)
+- Change target to 50°C
+- Listen for pump/burner changes
+- Press 'P' when pump sound changes
+- Compare bytes 16-17 to Phase 3
+
+Phase 5: MINIMUM POWER (7:00-9:00)
+- Change target to 30°C (minimum)
+- Maximum throttling
+- Record bytes 16-17 at minimum
+
+Phase 6: SHUTDOWN (9:00-10:00)
+- Send STOP command
+- Monitor cooling cycle
+- Record pump behavior during cooldown
+```
+
+### User Interaction
+
+During the test, the user can press:
+- `P` - Mark pump sound change (timestamps in log)
+- `B` - Mark burner sound change
+- `S` - Add custom note/observation
+- `Q` - Abort test and save log
+- `1-9` - Quick note: perceived pump speed level
+
+## File Output
+
+### Log File Format
+```
+autoterm_d5_test_YYYYMMDD_HHMMSS.log
+
+Timestamped entries:
+[HH:MM:SS.mmm] TX: AA 03 00 00 0F 58 7C
+[HH:MM:SS.mmm] RX: AA 04 12 00 0F ... (hex dump)
+[HH:MM:SS.mmm] PARSED: OPState=04 Voltage=13.2V B16=0x55 B17=0x52 FuelHz=1.2
+[HH:MM:SS.mmm] USER: Pump sound changed (marked 'P')
+[HH:MM:SS.mmm] PHASE: Starting Phase 4 - THROTTLE DOWN (target 50°C)
+```
+
+### Summary Report
+At end of test, generate summary:
+- Byte 16 range: min-max observed
+- Byte 17 range: min-max observed
+- Correlation events: pump marks vs byte changes
+- Phase-by-phase byte averages
+
+## Implementation Requirements
+
+### Dependencies
+```
+pyserial
+```
+
+### Command Line Interface
+```bash
+python autoterm_d5_test.py --port /dev/ttyUSB0 [--duration 600] [--logfile auto]
+```
+
+### Key Functions Needed
+
+1. `calculate_crc16(data)` - CRC calculation
+2. `build_command(cmd_id, payload)` - Build complete message with CRC
+3. `parse_status_response(data)` - Extract all bytes, especially 16-17
+4. `send_command(serial, cmd)` - Send and wait for response
+5. `start_heater(serial, temp)` - Temperature mode start
+6. `stop_heater(serial)` - Graceful shutdown
+7. `monitor_loop(serial, duration)` - Main polling loop with user input
+8. `generate_report(log_data)` - Summary at end
+
+### Error Handling
+
+- CRC validation on all received messages
+- Timeout handling (no response within 500ms)
+- Graceful shutdown on Ctrl+C
+- Auto-save log on any exit
+
+## Success Criteria
+
+**Primary Goal**: Determine if bytes 16-17 contain pump speed data on D5
+
+**Positive Indicators**:
+- Bytes 16-17 change when user hears pump speed change
+- Values correlate with temperature setpoint changes
+- Different values during startup vs running vs cooldown
+
+**Negative Indicators**:
+- Bytes 16-17 remain constant regardless of pump sound
+- Values don't change with throttling
+- No correlation with user-marked events
+
+## Notes for Implementation
+
+1. **Baud rate is 2400** - This is different from most Air heater documentation
+2. **CRC is big-endian** - Different from some implementations that use little-endian
+3. **D5 responds to temperature mode (0x01)** - Power mode (0x04) does NOT work
+4. **Response timing**: D5 typically responds within 100-200ms
+5. **Polling interval**: 1 second is standard, can go to 500ms for testing
+
+## References
+
+- Project documentation: Autoterm_D5_Project_Documentation_v2_0.md
+- Validated protocol: AutotermD5Protocol.md
+- Community research: grimoire314.wordpress.com, github.com/prclm/AutotermHeaterController
+- Hardware: VanPi USB-JST cable from Pekaway
+
+## Questions to Resolve
+
+1. Do bytes 16-17 on D5 represent Pierburg pump speed?
+2. Is pump speed controlled via serial protocol or hardware PWM?
+3. What is the full meaning of bytes 5-7 (error/status flags)?
+4. Does the D5 report coolant temperature in byte 13?
